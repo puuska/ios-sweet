@@ -1,0 +1,14 @@
+name: Actions Registration Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Registration test
+        run: echo "GitHub Actions registration OK"
