@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Minimal Phase 1A tests for the DAVINCI machine/ADT profile.
+
+Run: python3 tools/test_davinci_profile.py
+"""
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import adt  # noqa: E402
+import mkadt  # noqa: E402
+
+SEED = bytes(range(64))
+
+# SHA-256 of the default SWEET ADT with SEED and no optional /product node.
+# These are the pre-DAVINCI baseline values and must not change.
+SWEET_BASELINE = {
+    'sweet': '439e9ef56b04aac6ad21df2cc594d77c44be6816aa2ffc0f1a224b4174627e3b',
+    'sweet-qemu': '2c1aa8786563a84393b4790b8733fab583cf98be953e043f5cc22c79d4322a22',
+    'sweet-highmem': 'b6b26abe2e98ce1109bda72421e2ea346116bd82ea473b69e937f3a25462d163',
+}
+
+
+def node_at(root, *names):
+    n = root
+    for name in names:
+        matches = [c for c in n.children if c.name == name]
+        if len(matches) != 1:
+            raise AssertionError(f'expected one {name!r} under {n.name!r}, got {len(matches)}')
+        n = matches[0]
+    return n
+
+
+def prop(node, name):
+    for n, _flags, value in node.props:
+        if n == name:
+            return value
+    raise AssertionError(f'{node.name!r} has no property {name!r}')
+
+
+def u32(value):
+    return int.from_bytes(value, 'little')
+
+
+def u64s(value):
+    assert len(value) % 8 == 0, len(value)
+    return [int.from_bytes(value[i:i + 8], 'little') for i in range(0, len(value), 8)]
+
+
+def cstr(value):
+    return value.rstrip(b'\0').decode()
+
+
+class DavinciProfileTests(unittest.TestCase):
+    def setUp(self):
+        # Keep the test independent of the local Apple D22AP tree.
+        self._orig_product = mkadt.d22ap_product
+        mkadt.d22ap_product = lambda path=None: None
+
+    def tearDown(self):
+        mkadt.d22ap_product = self._orig_product
+
+    def build(self, machine='sweet', **kwargs):
+        blob = adt.serialize(mkadt.build(seed=SEED, machine=machine, **kwargs))
+        return adt.parse(blob)[0], blob
+
+    def test_sweet_default_output_unchanged(self):
+        for name, kwargs in [
+            ('sweet', {}),
+            ('sweet-qemu', {'qemu': True}),
+            ('sweet-highmem', {'highmem': True}),
+        ]:
+            root, blob = self.build(**kwargs)
+            self.assertEqual(hashlib.sha256(blob).hexdigest(), SWEET_BASELINE[name], name)
+            self.assertIn('xiaomi,sweet', [x.decode() for x in prop(root, 'compatible').split(b'\0') if x])
+        # The default profile still carries the SWEET-specific nodes.
+        root, _ = self.build()
+        self.assertTrue(any(c.name == 'sweet-fbcon' for c in root.children))
+        self.assertTrue(any(c.name == 'sweet-ufs' for c in root.children))
+        self.assertEqual(len(node_at(root, 'cpus').children), 8)
+
+    def test_davinci_phase1a_structure(self):
+        root, _ = self.build(machine='davinci')
+        compat = [x.decode() for x in prop(root, 'compatible').split(b'\0') if x]
+        self.assertIn('xiaomi,davinci', compat)
+        self.assertIn('qcom,sdmmagpie', compat)
+        self.assertIn('iPhone10,3', compat)  # iOS 16.7.16 userland identity preserved
+
+        chosen = node_at(root, 'chosen')
+        self.assertEqual(u64s(prop(chosen, 'dram-base')), [0xb0000000])
+        self.assertEqual(u64s(prop(chosen, 'dram-size')), [0x4ff00000])
+        self.assertEqual(cstr(prop(chosen, 'davinci,memory-handoff')),
+                         'provisional-live-fdt; abl-unverified')
+        self.assertEqual(u64s(prop(chosen, 'davinci,dram-banks')),
+                         [0x80000000, 0x80000000, 0x100000000, 0xfcc00000])
+        self.assertEqual(u32(prop(chosen, 'embedded-panic-log-size')), mkadt.PANIC_LOG_SIZE)
+
+        cpus = node_at(root, 'cpus')
+        self.assertEqual(len(cpus.children), 1)
+        cpu0 = cpus.children[0]
+        self.assertEqual(cpu0.name, 'cpu0')
+        self.assertEqual(cstr(prop(cpu0, 'compatible')), 'arm,armv8')
+        self.assertEqual(u32(prop(cpu0, 'reg')), 0)
+        self.assertEqual(cstr(prop(cpu0, 'state')), 'running')
+        self.assertEqual(u32(prop(cpu0, 'timebase-frequency')), 19200000)
+        self.assertEqual(u32(prop(cpu0, 'l2-cache-size')), 0x20000)
+        self.assertEqual(u32(prop(cpu0, 'l3-cache-size')), 0x100000)
+
+        arm_io = node_at(root, 'arm-io')
+        self.assertEqual([c.name for c in arm_io.children], ['gic'])
+        gic = arm_io.children[0]
+        self.assertEqual(cstr(prop(gic, 'compatible')), 'arm,gic-v3')
+        self.assertEqual(u32(prop(gic, 'virtual-timer-intid')), 19)
+        self.assertEqual(u64s(prop(gic, 'reg')),
+                         [0x16a00000, 0x10000, 0x16a60000, 0x100000])
+
+        pram = node_at(root, 'pram')
+        self.assertEqual(u64s(prop(pram, 'reg')), [0xfff00000, 0x100000])
+
+        names = [c.name for c in root.children]
+        for forbidden in ('sweet-fbcon', 'sweet-ufs', 'disp0', 'buttons'):
+            self.assertNotIn(forbidden, names)
+
+    def test_davinci_highmem_uses_upper_live_fdt_bank(self):
+        root, _ = self.build(machine='davinci', highmem=True)
+        chosen = node_at(root, 'chosen')
+        self.assertEqual(u64s(prop(chosen, 'dram-base')), [0x100000000])
+        self.assertEqual(u64s(prop(chosen, 'dram-size')), [0xfcb00000])
+        pram = node_at(root, 'pram')
+        self.assertEqual(u64s(prop(pram, 'reg')), [0x1fcb00000, 0x100000])
+
+    def test_davinci_rejects_qemu(self):
+        with self.assertRaises(ValueError):
+            mkadt.build(seed=SEED, machine='davinci', qemu=True)
+
+    def test_davinci_cli_selector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'davinci.adt')
+            proc = subprocess.run(
+                [sys.executable, mkadt.__file__, out, '--machine', 'davinci'],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(out, 'rb') as f:
+                root, _ = adt.parse(f.read())
+            compat = [x.decode() for x in prop(root, 'compatible').split(b'\0') if x]
+            self.assertIn('xiaomi,davinci', compat)
+            self.assertEqual(len(node_at(root, 'cpus').children), 1)
+
+    def test_xnu_patch_declares_davinci_profile(self):
+        patch = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             '..', 'xnu', 'patches', '0082-davinci-machine-profile.patch')
+        with open(patch) as f:
+            text = f.read()
+        for needle in (
+            'MACHINE_FLAGS_ARM64_DAVINCI',
+            'ARM64_BOARD_CONFIG_DAVINCI',
+            'DAVINCI_VTIMER_INTID      19',
+            'config/MASTER.arm64.davinci',
+        ):
+            self.assertIn(needle, text)
+        filesys = [line for line in text.splitlines() if line.startswith('+#  FILESYS_BASE =')]
+        self.assertTrue(filesys)
+        self.assertNotIn('sweet_hfs', filesys[0])
+        self.assertNotIn('mockfs', filesys[0])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

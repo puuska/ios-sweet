@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
+"""Build the minimal Apple Device Tree that the SWEET/DAVINCI xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+address comes from the target live FDT. Usage:
+  mkadt.py OUT.adt [--machine sweet|davinci] [--dump] [--qemu] [--highmem]
+
+The default is the existing SWEET profile and must remain byte-compatible.
 """
 import hashlib, os, struct, sys
 
@@ -41,6 +44,33 @@ QEMU_VTIMER_INTID = 27
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
+# DAVINCI (Xiaomi Mi 9T, SM7150-AA) Phase 1A provisional machine profile.
+# Captured live-FDT memory banks (runtime-capture/davinci/devicetree/
+# fdt.redacted.dts:21768-21772):
+#   bank0: 0x80000000 + 0x80000000
+#   bank1: 0x100000000 + 0xfcc00000
+# The upper bank contains no static reserved-memory nodes in the captured FDT,
+# so --highmem selects it. The default low range starts immediately above the
+# captured ramdump_fb reservation (0xaf000000 + 0x1000000, fdt:22026-22029) and
+# ends at the end of bank0. The lower static carve-outs are preserved (not
+# exposed to XNU). The live FDT dynamic shared-DMA pools have alloc-ranges
+# below 4GB; they are Linux-managed and not represented in XNU Phase 1A.
+# Original ABL memory handoff is unknown and unverified.
+DAVINCI_DRAM_BANKS = ((0x80000000, 0x80000000), (0x100000000, 0xfcc00000))
+DAVINCI_LOW_PHYS_BASE = 0xb0000000
+DAVINCI_LOW_MEM_SIZE = 0x50000000
+DAVINCI_HIGH_PHYS_BASE, DAVINCI_HIGH_MEM_SIZE = DAVINCI_DRAM_BANKS[1]
+DAVINCI_SOC_BASE = 0x01000000
+DAVINCI_GICD, DAVINCI_GICD_SIZE = 0x17a00000, 0x10000
+DAVINCI_GICR, DAVINCI_GICR_SIZE = 0x17a60000, 0x100000
+DAVINCI_TIMEBASE = 19200000
+# DAVINCI live FDT timer: PPI 3 is the virtual timer -> INTID 16 + 3 = 19.
+# pe_fiq.c accepts virtual-timer-intid only when it is a PPI in [16, 32).
+DAVINCI_VTIMER_INTID = 19
+DAVINCI_CPUS = 1
+DAVINCI_ECID = 0x444156494e434901  # 'DAVINCI' + 1, synthetic
+DAVINCI_BOOT_MANIFEST_HASH = hashlib.sha384(b'davinci boot manifest').digest()
+
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
 # derives product type, device class, home-button-less UI, artwork etc. from
 # the root identity and /product of the real D22AP device tree. That tree is
@@ -74,8 +104,15 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False):
+def build(seed=None, qemu=False, highmem=False, machine='sweet'):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
+    machine = machine.lower()
+    if machine == 'davinci':
+        if qemu:
+            raise ValueError('--qemu is SWEET-only; DAVINCI uses confirmed GIC/timer values')
+        return build_davinci(seed=seed, highmem=highmem)
+    if machine != 'sweet':
+        raise ValueError(f'unknown machine profile: {machine}')
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
@@ -241,10 +278,120 @@ def build(seed=None, qemu=False, highmem=False):
     ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]))
 
 
+def build_davinci(seed=None, highmem=False):
+    """DAVINCI Phase 1A: CPU0-only machine profile; no display/UFS/SMMU/SMP."""
+    assert DAVINCI_CPUS == 1, 'Phase 1A DAVINCI profile is CPU0-only'
+    if highmem:
+        phys_base, mem_size = DAVINCI_HIGH_PHYS_BASE, DAVINCI_HIGH_MEM_SIZE
+    else:
+        phys_base, mem_size = DAVINCI_LOW_PHYS_BASE, DAVINCI_LOW_MEM_SIZE
+    panic_base = phys_base + mem_size - PANIC_LOG_SIZE
+    mem_size -= PANIC_LOG_SIZE
+    seed = seed if seed is not None else os.urandom(64)
+    phandle = iter(range(1, 1000))
+    ph = lambda: ('AAPL,phandle', u32(next(phandle)))
+
+    chosen = node('chosen', [
+        ph(),
+        ('dram-base', u64(phys_base)),
+        ('dram-size', u64(mem_size)),
+        ('random-seed', seed),
+        ('debug-enabled', u32(1)),
+        ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
+        ('firmware-version', cstr('davinci-adt')),
+        ('system-firmware-version', cstr('davinci-adt')),
+        ('boot-manifest-hash', DAVINCI_BOOT_MANIFEST_HASH),
+        ('crypto-hash-method', cstr('sha2-384')),
+        # The iOS 16.7.16 userland identity remains the iPhone X (D22AP);
+        # hardware platform identity is xiaomi,davinci in the root compatible.
+        ('unique-chip-id', struct.pack('<Q', DAVINCI_ECID)),
+        ('chip-id', u32(0x8015)),
+        ('certificate-production-status', u32(0)),
+        ('effective-production-status-ap', u32(0)),
+        ('certificate-security-mode', u32(1)),
+        ('effective-security-mode-sep', u32(1)),
+        # Explicitly record that the range is a provisional live-FDT choice,
+        # not an ABL-verified handoff. XNU ignores this diagnostic property.
+        ('davinci,memory-handoff', cstr('provisional-live-fdt; abl-unverified')),
+        ('davinci,dram-banks', u64(*[x for bank in DAVINCI_DRAM_BANKS for x in bank])),
+    ], [node('memory-map', [ph()]),
+        node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
+
+    # CPU0 only for Phase 1A. The DAVINCI source DT and live FDT use
+    # compatible = "arm,armv8" and reg = 0 for CPU0. L2/L3 sizes are from
+    # the Xiaomi sdmmagpie.dtsi CPU0 node (0x20000/0x100000); CPU clock
+    # frequency is not sourced yet and is intentionally omitted.
+    cpu_nodes = [node('cpu0', [
+        ph(),
+        ('device_type', cstr('cpu')),
+        ('compatible', cstr('arm,armv8')),
+        ('reg', u32(0)),
+        ('cpu-id', u32(0)),
+        ('cluster-id', u32(0)),
+        ('cluster-type', u32(0)),
+        ('die-cluster-id', u32(0)),
+        ('cluster-core-id', u32(0)),
+        ('l2-cache-id', u32(0)),
+        ('l3-cache-id', u32(0)),
+        ('l2-cache-size', u32(0x20000)),
+        ('l3-cache-size', u32(0x100000)),
+        ('state', cstr('running')),
+        ('timebase-frequency', u32(DAVINCI_TIMEBASE)),
+    ])]
+    cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
+                         ('#size-cells', u32(0))], cpu_nodes)
+
+    # pe_fiq.c reads /arm-io/gic reg relative to /arm-io ranges; SOC_BASE is
+    # the ADT address-translation base, not a hardware register address.
+    gic = node('gic', [
+        ph(),
+        ('compatible', cstr('arm,gic-v3')),
+        ('interrupt-controller', b''),
+        ('virtual-timer-intid', u32(DAVINCI_VTIMER_INTID)),
+        ('reg', u64(DAVINCI_GICD - DAVINCI_SOC_BASE, DAVINCI_GICD_SIZE,
+                    DAVINCI_GICR - DAVINCI_SOC_BASE, DAVINCI_GICR_SIZE)),
+    ])
+    arm_io = node('arm-io', [
+        ph(),
+        ('device_type', cstr('davinci-io')),
+        ('compatible', cstr('davinci-io') + cstr('arm-io')),
+        ('#address-cells', u32(2)),
+        ('#size-cells', u32(2)),
+        ('ranges', u64(0, DAVINCI_SOC_BASE, 0x100000000 - DAVINCI_SOC_BASE)),
+    ], [gic])
+
+    defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
+    pram = node('pram', [ph(), ('reg', u64(panic_base) + u64(PANIC_LOG_SIZE))])
+
+    product_props = d22ap_product()
+    product = [node('product', [ph()] + product_props)] if product_props else []
+
+    return node('device-tree', [
+        ph(),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,davinci') + cstr('qcom,sdmmagpie') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('model', cstr('iPhone10,3')),
+        ('target-type', cstr('D22')),
+        ('target-sub-type', cstr('D22AP')),
+        ('manufacturer', cstr('Apple Inc.')),
+        ('#address-cells', u32(2)),
+        ('#size-cells', u32(2)),
+    ], [chosen, defaults, cpus, arm_io, pram] + product)
+
+
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('out')
+    ap.add_argument('--machine', choices=('sweet', 'davinci'), default='sweet', type=str.lower)
+    ap.add_argument('--qemu', action='store_true')
+    ap.add_argument('--highmem', action='store_true')
+    ap.add_argument('--dump', action='store_true')
+    args = ap.parse_args()
+    if args.machine == 'davinci' and args.qemu:
+        ap.error('--qemu is SWEET-only; the DAVINCI profile uses confirmed DAVINCI GIC/timer values')
+    root = build(qemu=args.qemu, highmem=args.highmem, machine=args.machine)
     blob = adt.serialize(root)
-    open(sys.argv[1], 'wb').write(blob)
-    if '--dump' in sys.argv:
+    open(args.out, 'wb').write(blob)
+    if args.dump:
         adt.dump(adt.parse(blob)[0])
-    print(f'{sys.argv[1]}: {len(blob)} bytes', file=sys.stderr)
+    print(f'{args.out}: {len(blob)} bytes', file=sys.stderr)
