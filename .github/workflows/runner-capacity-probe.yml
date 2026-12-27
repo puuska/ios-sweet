@@ -1,0 +1,112 @@
+# Temporary, dispatch-only capacity probe.
+# Does not install Xcode, build XNU, or access a device.
+
+name: runner-capacity-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-26-intel
+          - macos-26
+          - macos-15
+    steps:
+      - name: Collect runner facts
+        shell: bash
+        run: |
+          set -uo pipefail
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          out="$out_dir/runner-probe.txt"
+          strings_bin="/usr/bin/strings"
+          [ -x "$strings_bin" ] || strings_bin="$(command -v strings || true)"
+
+          {
+            echo "runner=${{ matrix.runner }}"
+            echo "collected_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+            echo
+            echo "=== sw_vers ==="
+            sw_vers 2>&1 || true
+
+            echo
+            echo "=== uname ==="
+            uname -a 2>&1 || true
+            echo "machine=$(uname -m 2>&1 || true)"
+
+            echo
+            echo "=== cpu ==="
+            echo "hw.ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+            echo "hw.physicalcpu=$(sysctl -n hw.physicalcpu 2>/dev/null || echo unknown)"
+            echo "hw.logicalcpu=$(sysctl -n hw.logicalcpu 2>/dev/null || echo unknown)"
+            echo "hw.model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
+            echo "hw.memsize=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+            echo "machdep.cpu.brand_string=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+
+            echo
+            echo "=== disk ==="
+            df -h / /Applications "$out_dir" 2>&1 || true
+            df -k / /Applications 2>&1 || true
+
+            echo
+            echo "=== default xcode ==="
+            echo "xcode-select=$(xcode-select -p 2>&1 || true)"
+            xcodebuild -version 2>&1 || true
+
+            echo
+            echo "=== default iig ==="
+            default_iig="$(xcrun --find iig 2>/dev/null || true)"
+            echo "iig_path=${default_iig:-not-found}"
+            if [ -n "$default_iig" ] && [ -x "$default_iig" ]; then
+              file "$default_iig" 2>&1 || true
+              versions="$("$strings_bin" "$default_iig" 2>/dev/null | grep -Eo 'DriverKit-[0-9]+(\.[0-9]+)*' | sort -u || true)"
+              echo "iig_versions=${versions:-unknown}"
+              otool -L "$default_iig" 2>&1 | head -20 || true
+              otool -l "$default_iig" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/{show=1; n=0} show{print; n++; if(n>=7) show=0}' || true
+            fi
+
+            echo
+            echo "=== available xcode installations ==="
+            found=0
+            for app in /Applications/Xcode*.app; do
+              [ -e "$app" ] || continue
+              found=1
+              echo "--- $app ---"
+              ls -ld "$app" 2>&1 || true
+              DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>&1 || true
+
+              iig="$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --find iig 2>/dev/null || true)"
+              echo "iig_path=${iig:-not-found}"
+              if [ -n "$iig" ] && [ -x "$iig" ]; then
+                file "$iig" 2>&1 || true
+                versions="$("$strings_bin" "$iig" 2>/dev/null | grep -Eo 'DriverKit-[0-9]+(\.[0-9]+)*' | sort -u || true)"
+                echo "iig_versions=${versions:-unknown}"
+                otool -L "$iig" 2>&1 | head -20 || true
+                otool -l "$iig" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/{show=1; n=0} show{print; n++; if(n>=7) show=0}' || true
+              fi
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "no /Applications/Xcode*.app installations found"
+            fi
+          } > "$out" 2>&1
+
+          cat "$out"
+
+      - name: Upload probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-probe-${{ matrix.runner }}
+          path: ${{ runner.temp }}/runner-probe.txt
+          if-no-files-found: warn
+          retention-days: 7
