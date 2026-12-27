@@ -1,6 +1,6 @@
 # DAVINCI status
 
-Assessment state: Phase 1A DAVINCI machine/ADT profile implemented (CPU0-only; not built or booted on hardware). No DAVINCI hardware support is claimed.
+Assessment state: Phase 1A DAVINCI machine/ADT profile implemented; Phase 1B build infrastructure prepared (CPU0-only; not built or booted on hardware). No DAVINCI hardware support is claimed.
 
 - Target: Xiaomi Mi 9T (`davinci`), SM7150-AA, ARM64.
 - Pinned source snapshots inspected: Xiaomi `davinci-p-oss` (`c218005419cfebd4332773623d464588752d7b11`), LineageOS `lineage-23.2` (`e03e5ba22586be70673afb5d3c3f70510524e658`), and DerpFest `HEAD` (`45740ef8e1b846261117cfb9fce6e5d4a61c0a43`).
@@ -51,3 +51,15 @@ Phase 1A added an isolated DAVINCI machine/ADT profile without changing the defa
 - **Limits:** No XNU compile/link or DAVINCI boot was performed; the local environment lacks the Apple SDK/buildtree required by `tools/xnu-cc.py`. Generic SWEET-only portability code (kmem RNG, PRNG, pthread, AES/SHA providers, AMFI/HFS/trust cache) remains `SWEET`-guarded and will need DAVINCI enablement in a later phase. CPU0 clock frequency is intentionally omitted (not sourced), and original ABL memory/FDT handoff remains unknown.
 
 Current phase endpoint: Phase 1A machine/ADT profile complete. No hardware support or boot-readiness claim. Next smallest actionable task: run the existing XNU workflow with `machine_config=DAVINCI` and fix the first compile/link failure (expected in generic SWEET-only portability guards) without changing SWEET defaults.
+
+## Phase 1B build infrastructure (2026-12-27)
+
+Phase 1B prepares the XNU CI toolchain without modifying XNU patches, SWEET defaults, or existing workflow inputs. No build was dispatched and no device access occurred.
+
+- **Runner:** `xnu.yml` runs on `macos-15-intel` (available hosted Intel image). Its current image ships Xcode 16.0-16.4 and 26.x, not Xcode 15.4.
+- **Xcode/iig:** `tools/select-xcode15.sh` uses an explicit `XCODE15_DEVELOPER_DIR` or an installed `/Applications/Xcode*15.4*.app`; when absent and `install_xcode15=true`, it runs `xcodes install 15.4 --experimental-unxip --no-superuser --empty-trash` (requires `XCODES_USERNAME`/`XCODES_PASSWORD`). It rejects any Xcode other than 15.4, verifies `xcrun --find iig` resolves inside that Xcode, and requires the embedded iig version `DriverKit-286`. Xcode 16.x iig emits `IORPC.kernelContent`, which xnu-8796 lacks. The selected `DEVELOPER_DIR` is exported to the build.
+- **Workflow parameters:** existing `macos_version` (13.5), `kernel_config` (DEVELOPMENT), `machine_config` (SWEET), and `keep_going` (true) inputs/defaults are preserved. Added optional `install_xcode15` (default false) and `XCODE15_DEVELOPER_DIR` repository variable.
+- **Validation:** `bash -n tools/select-xcode15.sh`; mocked toolchain checks accepted Xcode 15.4 + `DriverKit-286` and rejected Xcode 16.4, wrong iig version, iig outside the selected Xcode, and missing Xcode; `python3 tools/validate-repo.py` and `python3 tools/test_davinci_profile.py` pass.
+- **Blockers:** no CI dispatch or XNU build yet; the hosted image lacks preinstalled Xcode 15.4; unattended `xcodes` install needs Apple ID credentials and may be blocked by 2FA, so a pre-provisioned Xcode 15.4 via `XCODE15_DEVELOPER_DIR` is the fallback; runner free disk space may constrain the Xcode install.
+
+Current phase endpoint: Phase 1B build infrastructure prepared. No hardware support or boot-readiness claim. Next smallest actionable task: run `xnu.yml` with `machine_config=DAVINCI`, `install_xcode15=true` (or a pre-provisioned `XCODE15_DEVELOPER_DIR`), and fix the first compile/link failure.
