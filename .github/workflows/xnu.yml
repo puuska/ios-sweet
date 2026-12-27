@@ -19,6 +19,10 @@ on:
           - "false"
           - "true"
         default: "false"
+      interactive_xcode15_setup:
+        description: Start an actor-restricted Upterm session to install Xcode 15.4 in /Applications (normal builds skip SSH)
+        type: boolean
+        default: false
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
@@ -31,6 +35,9 @@ on:
 concurrency:
   group: xnu-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -51,6 +58,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Fetch build script
         run: |
@@ -69,6 +78,13 @@ jobs:
           brew install jq gum bash cmake ninja
           command -v xcodes >/dev/null 2>&1 || brew install xcodes
           sw_vers
+
+      - name: Interactive Xcode provisioning
+        if: ${{ inputs.interactive_xcode15_setup == true }}
+        uses: owenthereal/action-upterm@v2
+        with:
+          limit-access-to-actor: true
+          wait-timeout-minutes: 15
 
       - name: Select Xcode 15.4 and verify iig
         env:
