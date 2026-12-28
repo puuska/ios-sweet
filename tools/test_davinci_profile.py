@@ -5,6 +5,7 @@ Run: python3 tools/test_davinci_profile.py
 """
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,25 @@ def patch_section(patch_name, target):
 
 def added_lines(section):
     return [line[1:] for line in section if line.startswith('+') and not line.startswith('+++')]
+
+
+def workflow_text():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        '..', '.github', 'workflows', 'xnu.yml')
+    with open(path) as f:
+        return f.read()
+
+
+def workflow_steps(text):
+    steps_text = text.split('    steps:\n', 1)[1]
+    return [block for block in re.split(r'(?m)^      - ', steps_text) if block.strip()]
+
+
+def workflow_step(steps, needle):
+    matches = [step for step in steps if needle in step]
+    if len(matches) != 1:
+        raise AssertionError(f'expected one workflow step containing {needle!r}, got {len(matches)}')
+    return matches[0]
 
 
 class DavinciProfileTests(unittest.TestCase):
@@ -220,6 +240,100 @@ class DavinciProfileTests(unittest.TestCase):
             '0082-davinci-machine-profile.patch', 'makedefs/MakeInc.def')))
         self.assertIn('MACHINE_FLAGS_ARM64_DAVINCI', davinci_make)
         self.assertNotIn('MACHINE_FLAGS_ARM64_SWEET', davinci_make)
+
+    def test_xnu_workflow_xcode_cache_hit_miss_and_validation(self):
+        text = workflow_text()
+        steps = workflow_steps(text)
+        restore = workflow_step(steps, 'actions/cache/restore@v4')
+        cached_validation = workflow_step(steps, 'name: Validate cached Xcode 15.4')
+        remove_invalid = workflow_step(steps, 'name: Remove invalid cached Xcode')
+        cache_path = workflow_step(steps, 'name: Check cacheable Xcode path')
+        upterm = workflow_step(steps, 'owenthereal/action-upterm@v2')
+        select = workflow_step(steps, 'name: Select Xcode 15.4 and verify iig')
+        save = workflow_step(steps, 'actions/cache/save@v4')
+
+        self.assertIn('XCODE15_APP_PATH: /Applications/Xcode-15.4.0.app', text)
+        key_line = next(line for line in text.splitlines() if 'XCODE15_CACHE_KEY:' in line)
+        for token in ('macos-26-intel', '15.4.0', '15F31d', 'DriverKit-286'):
+            self.assertIn(token, key_line)
+
+        self.assertIn('continue-on-error: true', restore)
+        self.assertIn('path: ${{ env.XCODE15_APP_PATH }}', restore)
+        self.assertIn('key: ${{ env.XCODE15_CACHE_KEY }}', restore)
+
+        self.assertIn("if: ${{ steps.xcode_cache_restore.outputs.cache-hit == 'true' }}",
+                      cached_validation)
+        self.assertIn('continue-on-error: true', cached_validation)
+        self.assertIn('XCODE15_DEVELOPER_DIR: ${{ env.XCODE15_APP_PATH }}/Contents/Developer',
+                      cached_validation)
+        self.assertIn('run: bash tools/select-xcode15.sh', cached_validation)
+
+        self.assertIn("steps.xcode_cache_restore.outcome == 'failure'", remove_invalid)
+        self.assertIn("steps.cached_xcode_validation.outcome == 'failure'", remove_invalid)
+        self.assertIn('sudo rm -rf "$XCODE15_APP_PATH"', remove_invalid)
+
+        self.assertIn('cacheable=true', cache_path)
+        self.assertIn('::warning::', cache_path)
+
+        valid_hit = ("(steps.xcode_cache_restore.outputs.cache-hit == 'true' && "
+                     "steps.cached_xcode_validation.outcome == 'success')")
+        self.assertIn("inputs.interactive_xcode15_setup == true", upterm)
+        self.assertIn(f'!{valid_hit}', upterm)
+        self.assertIn('limit-access-to-actor: true', upterm)
+        self.assertIn('wait-timeout-minutes: 15', upterm)
+        self.assertNotIn('secrets.', upterm)
+
+        self.assertIn(f'if: ${{{{ !{valid_hit} }}}}', select)
+        self.assertIn('run: bash tools/select-xcode15.sh', select)
+
+        self.assertIn('continue-on-error: true', save)
+        self.assertIn("steps.xcode_cache_path.outputs.cacheable == 'true'", save)
+        self.assertIn(f'!{valid_hit}', save)
+        self.assertIn('path: ${{ env.XCODE15_APP_PATH }}', save)
+        self.assertIn('key: ${{ env.XCODE15_CACHE_KEY }}', save)
+        self.assertNotIn('XCODES_USERNAME', save)
+        self.assertNotIn('XCODES_PASSWORD', save)
+        self.assertNotIn('keychain', save.lower())
+        self.assertNotIn('ssh', save.lower())
+
+        order = [
+            'name: Restore cached Xcode 15.4',
+            'name: Validate cached Xcode 15.4',
+            'name: Remove invalid cached Xcode',
+            'name: Interactive Xcode provisioning',
+            'name: Select Xcode 15.4 and verify iig',
+            'name: Save Xcode 15.4 cache',
+            'name: Build',
+        ]
+        positions = [text.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_xnu_workflow_xcode_cache_size_and_validation_ordering(self):
+        steps = workflow_steps(workflow_text())
+        size_step = workflow_step(steps, 'name: Measure Xcode 15.4.app size')
+        self.assertIn('du -sh "$XCODE15_APP_PATH"', size_step)
+        self.assertIn('du -sk "$XCODE15_APP_PATH"', size_step)
+        self.assertIn('10 * 1024 * 1024', size_step)
+        self.assertIn('over_10g=true', size_step)
+        self.assertIn('::warning::', size_step)
+
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'select-xcode15.sh')
+        with open(script_path) as f:
+            script = f.read()
+        iig_check = script.index('if [[ "$IIG_VERSIONS" != "$EXPECTED_IIG_VERSION" ]]')
+        self.assertLess(iig_check, script.index('sudo xcode-select -s "$DEV_DIR"'))
+        self.assertLess(iig_check, script.index('if [[ -n "${GITHUB_ENV:-}" ]]'))
+        self.assertIn('xcrun --sdk macosx --show-sdk-path', script)
+        self.assertIn('xcrun --find clang', script)
+
+    def test_xnu_workflow_preserves_sweet_and_inputs(self):
+        text = workflow_text()
+        self.assertIn('runs-on: macos-26-intel', text)
+        self.assertIn("MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}", text)
+        self.assertRegex(text, r'machine_config:\n\s+description:.*\n\s+default: SWEET')
+        for name in ('macos_version', 'kernel_config', 'machine_config',
+                     'install_xcode15', 'interactive_xcode15_setup', 'keep_going'):
+            self.assertIn(f'      {name}:', text)
 
 
 if __name__ == '__main__':

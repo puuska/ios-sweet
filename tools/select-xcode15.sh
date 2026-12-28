@@ -2,10 +2,11 @@
 # Select an Xcode 15.4 toolchain and verify the iig used by the XNU build.
 #
 # xnu-8796 needs the Xcode 15 iig ABI. Xcode 16's iig emits
-# IORPC.kernelContent, which xnu-8796 does not define. The hosted
-# macos-15-intel image currently ships only Xcode 16.x/26.x, so this script
-# either uses a pre-provisioned Xcode (XCODE15_DEVELOPER_DIR) or installs
-# Xcode 15.4 with xcodes when INSTALL_XCODE15=true.
+# IORPC.kernelContent, which xnu-8796 does not define. The selected
+# macos-26-intel runner reports Xcode 26.6 / iig DriverKit-440 (the probe did
+# not test Xcode 15.4), so this script either uses a pre-provisioned Xcode
+# (XCODE15_DEVELOPER_DIR) or installs Xcode 15.4 with xcodes when
+# INSTALL_XCODE15=true.
 
 set -euo pipefail
 
@@ -91,23 +92,13 @@ if [[ -z "$DEV_DIR" ]]; then
 fi
 
 export DEVELOPER_DIR="$DEV_DIR"
-
-if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-  sudo xcode-select -s "$DEV_DIR"
-fi
+DEV_REAL="$(resolve_path "$DEV_DIR")"
 
 if [[ "$INSTALLED_NOW" == "true" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
   sudo env DEVELOPER_DIR="$DEV_DIR" xcodebuild -license accept
   if ! env DEVELOPER_DIR="$DEV_DIR" xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
     sudo env DEVELOPER_DIR="$DEV_DIR" xcodebuild -runFirstLaunch
   fi
-fi
-
-if [[ -n "${GITHUB_ENV:-}" ]]; then
-  {
-    echo "DEVELOPER_DIR=$DEV_DIR"
-    echo "XCODE15_DEVELOPER_DIR=$DEV_DIR"
-  } >> "$GITHUB_ENV"
 fi
 
 XCODE_BUILD_INFO="$(env DEVELOPER_DIR="$DEV_DIR" xcodebuild -version 2>&1)" \
@@ -119,10 +110,25 @@ if [[ "$XCODE_VERSION" != "$TARGET_XCODE_VERSION" && "$XCODE_VERSION" != "${TARG
   fail "Expected Xcode ${TARGET_XCODE_VERSION}, got '${XCODE_VERSION:-unknown}' at $DEV_DIR; refusing to use an unexpected Xcode/iig"
 fi
 
+SDK_PATH="$(env DEVELOPER_DIR="$DEV_DIR" xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+[[ -n "$SDK_PATH" && -d "$SDK_PATH" ]] || fail "xcrun could not resolve a valid macOS SDK in $DEV_DIR"
+SDK_REAL="$(resolve_path "$SDK_PATH")"
+case "$SDK_REAL" in
+  "$DEV_REAL"/*) ;;
+  *) fail "Refusing macOS SDK outside the selected Xcode: $SDK_REAL (selected $DEV_REAL)" ;;
+esac
+
+CLANG="$(env DEVELOPER_DIR="$DEV_DIR" xcrun --find clang 2>/dev/null || true)"
+[[ -n "$CLANG" && -x "$CLANG" ]] || fail "xcrun could not find clang in $DEV_DIR"
+CLANG_REAL="$(resolve_path "$CLANG")"
+case "$CLANG_REAL" in
+  "$DEV_REAL"/*) ;;
+  *) fail "Refusing clang outside the selected Xcode: $CLANG_REAL (selected $DEV_REAL)" ;;
+esac
+
 IIG="$(env DEVELOPER_DIR="$DEV_DIR" xcrun --find iig 2>/dev/null || true)"
 [[ -n "$IIG" && -x "$IIG" ]] || fail "xcrun could not find an executable iig in $DEV_DIR"
 
-DEV_REAL="$(resolve_path "$DEV_DIR")"
 IIG_REAL="$(resolve_path "$IIG")"
 case "$IIG_REAL" in
   "$DEV_REAL"/*) ;;
@@ -138,6 +144,17 @@ STRINGS_BIN="/usr/bin/strings"
 IIG_VERSIONS="$("$STRINGS_BIN" "$IIG_REAL" 2>/dev/null | grep -Eo 'DriverKit-[0-9]+(\.[0-9]+)*' | sort -u || true)"
 if [[ "$IIG_VERSIONS" != "$EXPECTED_IIG_VERSION" ]]; then
   fail "Unexpected iig version at $IIG_REAL: '${IIG_VERSIONS:-unknown}' (expected ${EXPECTED_IIG_VERSION}; Xcode 16 iig is incompatible with xnu-8796)"
+fi
+
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  sudo xcode-select -s "$DEV_DIR"
+fi
+
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  {
+    echo "DEVELOPER_DIR=$DEV_DIR"
+    echo "XCODE15_DEVELOPER_DIR=$DEV_DIR"
+  } >> "$GITHUB_ENV"
 fi
 
 echo "Selected Xcode ${XCODE_VERSION} at ${DEV_DIR}"

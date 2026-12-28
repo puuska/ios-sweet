@@ -45,6 +45,10 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
+  XCODE15_APP_PATH: /Applications/Xcode-15.4.0.app
+  # Cache keys are immutable; bump the trailing revision if a corrupt/incomplete
+  # entry is detected and Xcode 15.4 is reinstalled.
+  XCODE15_CACHE_KEY: macos-26-intel-xcode-15.4.0-15F31d-DriverKit-286-v1
   XCODE15_DEVELOPER_DIR: ${{ vars.XCODE15_DEVELOPER_DIR }}
 
 jobs:
@@ -81,19 +85,80 @@ jobs:
           command -v xcodes >/dev/null 2>&1 || brew install xcodes
           sw_vers
 
+      - name: Restore cached Xcode 15.4
+        id: xcode_cache_restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.XCODE15_APP_PATH }}
+          key: ${{ env.XCODE15_CACHE_KEY }}
+
+      - name: Validate cached Xcode 15.4
+        id: cached_xcode_validation
+        if: ${{ steps.xcode_cache_restore.outputs.cache-hit == 'true' }}
+        continue-on-error: true
+        env:
+          INSTALL_XCODE15: "false"
+          XCODE15_DEVELOPER_DIR: ${{ env.XCODE15_APP_PATH }}/Contents/Developer
+        run: bash tools/select-xcode15.sh
+
+      - name: Remove invalid cached Xcode
+        if: ${{ steps.xcode_cache_restore.outcome == 'failure' || (steps.xcode_cache_restore.outputs.cache-hit == 'true' && steps.cached_xcode_validation.outcome == 'failure') }}
+        run: |
+          echo "Removing incomplete or invalid cached Xcode at $XCODE15_APP_PATH"
+          sudo rm -rf "$XCODE15_APP_PATH"
+
       - name: Interactive Xcode provisioning
-        if: ${{ inputs.interactive_xcode15_setup == true }}
+        if: ${{ inputs.interactive_xcode15_setup == true && !(steps.xcode_cache_restore.outputs.cache-hit == 'true' && steps.cached_xcode_validation.outcome == 'success') }}
         uses: owenthereal/action-upterm@v2
         with:
           limit-access-to-actor: true
           wait-timeout-minutes: 15
 
       - name: Select Xcode 15.4 and verify iig
+        if: ${{ !(steps.xcode_cache_restore.outputs.cache-hit == 'true' && steps.cached_xcode_validation.outcome == 'success') }}
         env:
           INSTALL_XCODE15: ${{ inputs.install_xcode15 || 'false' }}
           XCODES_USERNAME: ${{ secrets.XCODES_USERNAME }}
           XCODES_PASSWORD: ${{ secrets.XCODES_PASSWORD }}
         run: bash tools/select-xcode15.sh
+
+      - name: Check cacheable Xcode path
+        id: xcode_cache_path
+        run: |
+          if [[ -d "$XCODE15_APP_PATH" ]]; then
+            echo "cacheable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Validated Xcode 15.4 is not at $XCODE15_APP_PATH; skipping cache save. Install Xcode 15.4 at that exact path to enable caching."
+            echo "cacheable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Measure Xcode 15.4.app size
+        id: xcode_size
+        if: ${{ steps.xcode_cache_path.outputs.cacheable == 'true' }}
+        run: |
+          set -euo pipefail
+          du -sh "$XCODE15_APP_PATH"
+          size_kb="$(du -sk "$XCODE15_APP_PATH" | awk '{print $1}')"
+          size_h="$(du -sh "$XCODE15_APP_PATH" | awk '{print $1}')"
+          limit_kb=$((10 * 1024 * 1024))
+          echo "Xcode 15.4.app size: ${size_h} (${size_kb} KiB)"
+          echo "size_human=${size_h}" >> "$GITHUB_OUTPUT"
+          echo "size_kb=${size_kb}" >> "$GITHUB_OUTPUT"
+          if [ "$size_kb" -gt "$limit_kb" ]; then
+            echo "over_10g=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Xcode 15.4.app is ${size_h} uncompressed, above GitHub's default 10 GiB cache budget. actions/cache/save may still fit if compression brings it below 10 GB, but this is not guaranteed; see DAVINCI_STATUS.md."
+          else
+            echo "over_10g=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Xcode 15.4 cache
+        if: ${{ steps.xcode_cache_path.outputs.cacheable == 'true' && !(steps.xcode_cache_restore.outputs.cache-hit == 'true' && steps.cached_xcode_validation.outcome == 'success') }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.XCODE15_APP_PATH }}
+          key: ${{ env.XCODE15_CACHE_KEY }}
 
       - name: Build
         working-directory: dxb
