@@ -49,12 +49,14 @@ env:
 
 jobs:
   build:
-    # macos-15-intel is the available hosted Intel image, but currently ships
-    # only Xcode 16.x/26.x. xnu-8796 requires Xcode 15.4's iig (DriverKit-286);
-    # Xcode 16.4's iig (DriverKit-427.100.5) emits IORPC.kernelContent, which
-    # this xnu lacks. tools/select-xcode15.sh installs/selects 15.4 and gates
-    # on the exact iig version; never silently select Xcode 16.
-    runs-on: macos-15-intel
+    # macos-26-intel is the selected hosted Intel image (probe: i7-8700B,
+    # 4 CPUs, 132 GiB free, macOS 26.6, Xcode 26.6, iig DriverKit-440).
+    # xnu-8796 requires Xcode 15.4's iig (DriverKit-286); Xcode 16.4's iig
+    # (DriverKit-427.100.5) emits IORPC.kernelContent, which this xnu lacks.
+    # The probe did not test Xcode 15.4. tools/select-xcode15.sh installs/
+    # selects 15.4 and gates on the exact iig version; never silently select
+    # a newer Xcode.
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
