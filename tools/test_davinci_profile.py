@@ -55,6 +55,29 @@ def cstr(value):
     return value.rstrip(b'\0').decode()
 
 
+def patch_section(patch_name, target):
+    patch_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'xnu', 'patches')
+    with open(os.path.join(patch_dir, patch_name)) as f:
+        lines = f.read().splitlines()
+    sections = []
+    current = []
+    for line in lines:
+        if line.startswith('--- ') and current:
+            sections.append(current)
+            current = []
+        current.append(line)
+    if current:
+        sections.append(current)
+    for section in sections:
+        if f'+++ b/{target}' in section:
+            return section
+    raise AssertionError(f'{patch_name} has no section for {target}')
+
+
+def added_lines(section):
+    return [line[1:] for line in section if line.startswith('+') and not line.startswith('+++')]
+
+
 class DavinciProfileTests(unittest.TestCase):
     def setUp(self):
         # Keep the test independent of the local Apple D22AP tree.
@@ -166,6 +189,37 @@ class DavinciProfileTests(unittest.TestCase):
         self.assertTrue(filesys)
         self.assertNotIn('sweet_hfs', filesys[0])
         self.assertNotIn('mockfs', filesys[0])
+
+    def test_davinci_does_not_compile_unguarded_sweet_sample_dependency(self):
+        conf = '\n'.join(added_lines(patch_section(
+            '0054-sweet-process-sampler.patch', 'bsd/conf/files')))
+        self.assertIn('bsd/dev/sweet_sample.c', conf)
+
+        sampler = '\n'.join(added_lines(patch_section(
+            '0054-sweet-process-sampler.patch', 'bsd/dev/sweet_sample.c')))
+        guard = '#if defined(ARM64_BOARD_CONFIG_SWEET)'
+        end = '#endif /* ARM64_BOARD_CONFIG_SWEET */'
+        self.assertIn('sweet_sample_task(', sampler)
+        self.assertIn(guard, sampler)
+        self.assertIn(end, sampler)
+        self.assertLess(sampler.index(guard), sampler.index('#include <sys/param.h>'))
+        self.assertGreater(sampler.rindex(end), sampler.index('sweet_sample_start(void)'))
+
+        later = '\n'.join(patch_section(
+            '0055-sweet-aks-ext-state-sampler-depth.patch', 'bsd/dev/sweet_sample.c'))
+        self.assertNotIn('-' + guard, later)
+        self.assertNotIn('-' + end, later)
+
+        exception = '\n'.join(patch_section(
+            '0054-sweet-process-sampler.patch', 'osfmk/kern/exception.c'))
+        self.assertIn('sweet_sample_task(const char *name, int pid, task_t task)', exception)
+        self.assertLess(exception.index('sweet_sample_task(const char *name'),
+                        exception.index('#endif /* ARM64_BOARD_CONFIG_SWEET */'))
+
+        davinci_make = '\n'.join(added_lines(patch_section(
+            '0082-davinci-machine-profile.patch', 'makedefs/MakeInc.def')))
+        self.assertIn('MACHINE_FLAGS_ARM64_DAVINCI', davinci_make)
+        self.assertNotIn('MACHINE_FLAGS_ARM64_SWEET', davinci_make)
 
 
 if __name__ == '__main__':

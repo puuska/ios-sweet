@@ -128,7 +128,8 @@
  		fConsolePaused = true;
 --- /dev/null
 +++ b/bsd/dev/sweet_sample.c
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
 +/*
 + * SWEET process sampler: where is a daemon stuck?
 + *
@@ -217,3 +218,4 @@
 +		thread_deallocate(thread);
 +	}
 +}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

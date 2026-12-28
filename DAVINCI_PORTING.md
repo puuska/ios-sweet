@@ -16,7 +16,7 @@ This is a source comparison, not a hardware test. SWEET documentation describes 
 | Framebuffer | Early console and `AppleCLCD` userspace service copy to SWEET ABL framebuffer at `0x9c000000`, 1080x2400, stride 4320; iOS presented size is 1125x2436. | Software rendering and console approach may be reusable. ABL framebuffer address/format/stride, DAVINCI native mode, panel variant and handoff lifetime are not established. No DAVINCI display driver/DSI initialization exists in this repo. |
 | UFS | Shim and XNU use SWEET UFSHCI at `0x01d84000`; XNU driver takes over an ABL-initialized host and implements partition/root I/O. | Generic UFSHCI/SCSI block code is potentially reusable if compatible, but host address, clocks/resets/PHY, power, DMA addressing and ABL host state need DAVINCI DT/source confirmation. A cold-start Qualcomm UFS controller driver is absent. |
 | Touch | SWEET-specific Goodix GT9896 over GENI I2C, with SWEET QUP/rail/IRQ assumptions (documented address `0xa84000`). | Xiaomi DAVINCI DTS declares Goodix GT9889 on GENI SE7, address `0x5d`, with its own GPIO and regulator wiring (details below). Protocol and XNU HID event service can be reused only after controller-specific validation. |
-| Build workflow | XNU builds on GitHub macOS with Xcode 15.4 / `iig`, pinned blacktop build script, and Apple clang/KDK inputs; shim uses `aarch64-linux-gnu-gcc`, binutils, `mkbootimg`; image tooling is Linux/Python and external filesystem tools. | Phase 1B switches the XNU workflow to `macos-15-intel` and selects/verifies Xcode 15.4 iig (`DriverKit-286`) via `tools/select-xcode15.sh`; the DAVINCI machine/ADT profile remains default-preserving. Full XNU compile/link has not run yet. |
+| Build workflow | XNU builds on GitHub macOS with Xcode 15.4 / `iig`, pinned blacktop build script, and Apple clang/KDK inputs; shim uses `aarch64-linux-gnu-gcc`, binutils, `mkbootimg`; image tooling is Linux/Python and external filesystem tools. | Phase 1B switches the XNU workflow to `macos-26-intel` and selects/verifies Xcode 15.4 iig (`DriverKit-286`) via `tools/select-xcode15.sh`; the probe reported Xcode 26.6 / `DriverKit-440`, and Xcode 15.4 compatibility on macOS 26.6 remains unverified. Full XNU compile/link has not run yet. |
 
 ## Findings
 
@@ -107,7 +107,9 @@ Porting implication: this establishes the machine/ADT skeleton and CPU0/GIC/time
 
 ## Phase 1B build infrastructure (2026-12-27)
 
-- XNU CI targets `macos-15-intel`; the hosted image currently ships Xcode 16.x/26.x only.
+- XNU CI targets `macos-26-intel`, selected from probe results (Intel i7-8700B, 4 CPUs, 132 GiB free disk, macOS 26.6, Xcode 26.6, iig `DriverKit-440`); the image has no tested Xcode 15.4.
 - `tools/select-xcode15.sh` requires Xcode 15.4 and `iig` `DriverKit-286`, rejecting Xcode 16 iig (`IORPC.kernelContent`). It can use `XCODE15_DEVELOPER_DIR` or install 15.4 via `xcodes` when `install_xcode15=true` (Apple ID secrets required; 2FA may block unattended installs).
-- Existing workflow inputs/defaults (`macos_version=13.5`, `kernel_config=DEVELOPMENT`, `machine_config=SWEET`, `keep_going=true`) are unchanged; no XNU patches or SWEET profile data were modified. No build was dispatched.
+- The probe did not test Xcode 15.4; `DriverKit-286` compatibility on `macos-26-intel` / macOS 26.6 remains unverified.
+- DAVINCI link fix: `bsd/dev/sweet_sample.c` is now `ARM64_BOARD_CONFIG_SWEET`-guarded (patch `0054`; `0055` offsets updated), removing the DAVINCI reference to SWEET-only `sweet_sample_task` without changing SWEET behavior. Regression test added.
+- Existing workflow inputs/defaults (`macos_version=13.5`, `kernel_config=DEVELOPMENT`, `machine_config=SWEET`, `keep_going=true`) are unchanged; no SWEET profile data were modified. No build was dispatched.
 - Next: run the DAVINCI workflow build and address the first compile/link failure.
